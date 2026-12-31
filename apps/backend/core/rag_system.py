@@ -959,10 +959,16 @@ class RAGSystem:
                 cached_result = self.cache.get(cache_key)
                 if cached_result:
                     logger.info("✅ Using result from cache")
-                    # Deserialize the cached JSON back into SearchResult objects
                     cached_data = json.loads(cached_result)
-                    return [SearchResult(document=Document(**item['document']), **{k: v for k, v in item.items() if k != 'document'}) for item in cached_data]
-
+                    results = []
+                    for item in cached_data:
+                        doc_data = item['document']
+                        if doc_data.get('created_at'):
+                            doc_data['created_at'] = datetime.fromisoformat(doc_data['created_at'])
+                        doc = Document(**doc_data)
+                        results.append(SearchResult(document=doc, score=item['score'], relevance=item['relevance']))
+                    return results
+            
             # Create query embedding
             query_embedding = await self.embedding_provider.get_embedding(query)
             if not query_embedding:
@@ -975,9 +981,14 @@ class RAGSystem:
             # Cache results
             if use_cache and results:
                 cache_key = f"search:{hashlib.md5(query.encode()).hexdigest()}"
-                # Note: Caching complex objects requires a custom serializer
-                # For simplicity, we'll just cache the raw data here.
-                cache_data = json.dumps([asdict(res) for res in results])
+
+                # Custom JSON serializer for datetime
+                def datetime_serializer(obj):
+                    if isinstance(obj, datetime):
+                        return obj.isoformat()
+                    raise TypeError(f"Type {type(obj)} not serializable")
+
+                cache_data = json.dumps([asdict(result) for result in results], default=datetime_serializer)
                 self.cache.setex(cache_key, 1800, cache_data)  # Cache for 30 minutes
 
             return results

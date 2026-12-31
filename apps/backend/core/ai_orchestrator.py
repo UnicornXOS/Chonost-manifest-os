@@ -171,7 +171,11 @@ class AIOrchestrator:
             test_messages = [{"role": "user", "content": "Hello"}]
             
             # The unified client is initialized with config, so we just call it.
-            result = await self.ai_client.generate_response(provider, test_messages, max_tokens=10)
+            provider_config = user_providers.get(provider, {})
+            test_kwargs = {"max_tokens": 10, **provider_config.get("config", {})}
+            if provider_config.get("model"):
+                test_kwargs["model"] = provider_config["model"]
+            result = await self.ai_client.generate_response(provider, test_messages, **test_kwargs)
 
             if result and result.get('success'):
                 return {"success": True, "details": {"status": "connected", "response": result.get('content')}}
@@ -218,7 +222,11 @@ class AIOrchestrator:
             for provider_name in user_providers.keys():
                 try:
                     # The unified client handles the authentication and provider logic
-                    result = await self.ai_client.generate_response(provider_name, messages, **kwargs)
+                    provider_config = user_providers.get(provider_name, {})
+                    provider_kwargs = {**provider_config.get("config", {}), **kwargs}
+                    if not model and provider_config.get("model"):
+                        provider_kwargs["model"] = provider_config["model"]
+                    result = await self.ai_client.generate_response(provider_name, messages, **provider_kwargs)
                     
                     if result and result.get('success'):
                         # Track usage

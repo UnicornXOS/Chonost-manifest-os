@@ -3,14 +3,29 @@ MCP AI Orchestrator - Main Entry Point.
 """
 
 import uvicorn
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: Nothing to do for now
+    yield
+    # Shutdown: Close AI client connections
+    try:
+        from .utils.unified_ai_client import get_client
+        client = get_client()
+        await client.shutdown()
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(f"Error during AI client shutdown: {e}")
 
 # Create FastAPI app for MCP orchestrator
 app = FastAPI(
     title="MCP AI Orchestrator",
     description="AI-powered MCP (Model Context Protocol) Orchestrator",
     version="2.2.0",
+    lifespan=lifespan,
 )
 
 # Add CORS middleware
@@ -37,6 +52,7 @@ try:
     from .mcp.client import MCPClient
     from .config import Settings
     from api.handlers import router as api_router
+    from api.chat_routes import router as chat_router
 
     # Initialize MCP components
     settings = Settings()
@@ -47,6 +63,7 @@ try:
 
     # Include API router
     app.include_router(api_router, prefix="/api", tags=["api"])
+    app.include_router(chat_router, prefix="/api/v1", tags=["v1"])
 
 except ImportError as e:
     print(f"Warning: MCP components not available: {e}")

@@ -11,11 +11,13 @@ import os
 import httpx
 import json
 import logging
-import openai
+import asyncio
+from openai import AsyncOpenAI
+import google.generativeai as genai
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional
 
-from ..config import get_config
+from ..config import settings
 
 # --- Setup Logging ---
 logging.basicConfig(level=logging.INFO)
@@ -55,12 +57,17 @@ class AIProviderStrategy(ABC):
         """
         pass
 
+    @abstractmethod
+    async def close(self):
+        """Closes the underlying client/session."""
+        pass
+
 # --- Concrete Strategies ---
 
 class OpenAIStrategy(AIProviderStrategy):
     """Strategy for interacting with OpenAI models."""
-    def __init__(self, api_key: str, base_url: Optional[str] = None, model: str = "gpt-4o-mini", temperature: float = 0.7, max_tokens: int = 2000):
-        self.client = openai.AsyncOpenAI(api_key=api_key, base_url=base_url)
+    def __init__(self, api_key: str, base_url: Optional[str] = None, model: str = "gpt-4o-mini", temperature: float = 0.7, max_tokens: int = 2000, timeout: float = 60.0, max_retries: int = 3):
+        self.client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries)
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -117,6 +124,10 @@ class OpenAIStrategy(AIProviderStrategy):
             logger.error(f"❌ OpenAI embedding error: {str(e)}")
             return {'success': False, 'error': str(e)}
 
+    async def close(self):
+        """Closes the OpenAI client."""
+        await self.client.close()
+
 
 class OllamaStrategy(AIProviderStrategy):
     """Strategy for interacting with Ollama models."""
@@ -148,8 +159,23 @@ class OllamaStrategy(AIProviderStrategy):
                 payload["system"] = system_prompt
 
             logger.info(f"🤖 Sending prompt to Ollama model {payload['model']}...")
-            response = await self.client.post(f"{self.base_url}/api/generate", json=payload)
-            response.raise_for_status()  # Raise an exception for bad status codes
+
+            # Implementation of retry handling
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    response = await self.client.post(f"{self.base_url}/api/generate", json=payload)
+                    response.raise_for_status()
+                    break
+                except (httpx.ConnectError, httpx.TimeoutException) as e:
+                    if attempt == max_retries - 1:
+                        logger.error(f"❌ Ollama connection failed after {max_retries} attempts: {str(e)}")
+                        raise
+                    logger.warning(f"⚠️ Ollama connection attempt {attempt + 1} failed, retrying...: {str(e)}")
+                    await asyncio.sleep(2**attempt) # Exponential backoff
+                except httpx.HTTPStatusError as e:
+                    logger.error(f"❌ Ollama returned HTTP error: {e.response.status_code} - {e.response.text}")
+                    return {'success': False, 'error': f"HTTP {e.response.status_code}: {e.response.text}"}
 
             result = response.json()
             logger.info(f"✅ Received response from {payload['model']}.")
@@ -164,7 +190,7 @@ class OllamaStrategy(AIProviderStrategy):
                     'eval_count': result.get('eval_count'),
                 }
             }
-        except httpx.RequestError as e:
+        except Exception as e:
             logger.error(f"❌ An error occurred while communicating with Ollama: {str(e)}")
             return {'success': False, 'error': str(e)}
 
@@ -188,9 +214,13 @@ class OllamaStrategy(AIProviderStrategy):
                 'embedding': result.get('embedding'),
                 'metadata': {'model': model_to_use}
             }
-        except httpx.RequestError as e:
+        except Exception as e:
             logger.error(f"❌ Ollama embedding error: {str(e)}")
             return {'success': False, 'error': str(e)}
+
+    async def close(self):
+        """Closes the httpx client."""
+        await self.client.aclose()
 
 
 # Placeholder for other strategies
@@ -199,30 +229,107 @@ class OpenRouterStrategy(AIProviderStrategy):
         return {"provider": "openrouter", "content": "Not implemented yet"}
     async def embed(self, text: str, model: Optional[str] = None) -> Dict[str, Any]:
         return {'success': False, 'error': 'Not implemented'}
+    async def close(self):
+        pass
+
 
 class GoogleStrategy(AIProviderStrategy):
+    """Strategy for interacting with Google's Generative AI models."""
+    def __init__(self, api_key: str, model: str = "gemini-1.5-flash"):
+        try:
+            genai.configure(api_key=api_key)
+            self.model = genai.GenerativeModel(model)
+            self.model_name = model
+            logger.info(f"GoogleStrategy initialized for model {self.model_name}")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize GoogleStrategy: {str(e)}")
+            raise
+
     async def generate_response(self, messages: List[Dict[str, str]], **kwargs) -> Dict[str, Any]:
-        return {"provider": "google", "content": "Not implemented yet"}
+        """Generates a response using the Google Generative AI API."""
+        try:
+            model_name = kwargs.get('model', self.model_name)
+            model = genai.GenerativeModel(model_name) if model_name != self.model_name else self.model
+
+            # Convert messages to the format expected by the Google API
+            # The role for the model's response should be 'model'.
+            formatted_messages = [
+                {
+                    "role": "user" if msg["role"] == "user" else "model",
+                    "parts": [{"text": msg["content"]}]
+                } for msg in messages
+            ]
+
+            response = await model.generate_content_async(
+                formatted_messages,
+                generation_config=genai.types.GenerationConfig(
+                    # Only one candidate is needed
+                    candidate_count=1,
+                    temperature=kwargs.get('temperature', 0.7)
+                )
+            )
+
+            return {
+                'success': True,
+                'provider': 'google',
+                'content': response.text,
+                'metadata': {
+                    'model': model_name,
+                    'prompt_feedback': str(response.prompt_feedback) if hasattr(response, 'prompt_feedback') else 'N/A'
+                }
+            }
+        except Exception as e:
+            logger.error(f"❌ Google AI API error: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
+
     async def embed(self, text: str, model: Optional[str] = None) -> Dict[str, Any]:
-        return {'success': False, 'error': 'Not implemented'}
+        """Generates an embedding using the Google Generative AI API."""
+        try:
+            model_to_use = model or "models/embedding-001"
+            result = await genai.embed_content_async(
+                model=model_to_use,
+                content=text,
+                task_type="retrieval_document"
+            )
+            return {
+                'success': True,
+                'provider': 'google',
+                'embedding': result['embedding'],
+                'metadata': {'model': model_to_use}
+            }
+        except Exception as e:
+            logger.error(f"❌ Google embedding error: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
+    async def close(self):
+        pass
+
+
 
 class AnthropicStrategy(AIProviderStrategy):
     async def generate_response(self, messages: List[Dict[str, str]], **kwargs) -> Dict[str, Any]:
         return {"provider": "anthropic", "content": "Not implemented yet"}
     async def embed(self, text: str, model: Optional[str] = None) -> Dict[str, Any]:
         return {'success': False, 'error': 'Not implemented'}
+    async def close(self):
+        pass
 
 class DeepSeekStrategy(AIProviderStrategy):
     async def generate_response(self, messages: List[Dict[str, str]], **kwargs) -> Dict[str, Any]:
         return {"provider": "deepseek", "content": "Not implemented yet"}
     async def embed(self, text: str, model: Optional[str] = None) -> Dict[str, Any]:
         return {'success': False, 'error': 'Not implemented'}
+    async def close(self):
+        pass
 
 class MistralStrategy(AIProviderStrategy):
     async def generate_response(self, messages: List[Dict[str, str]], **kwargs) -> Dict[str, Any]:
         return {"provider": "mistral", "content": "Not implemented yet"}
     async def embed(self, text: str, model: Optional[str] = None) -> Dict[str, Any]:
         return {'success': False, 'error': 'Not implemented'}
+    async def close(self):
+        pass
 
 
 class UnifiedAIClient:
@@ -235,7 +342,7 @@ class UnifiedAIClient:
         Initializes the client by loading configuration and setting up strategies.
         """
         self._strategies: Dict[str, AIProviderStrategy] = {}
-        self.config = get_config()
+        self.config = settings
         self._init_strategies()
 
     def _init_strategies(self):
@@ -249,9 +356,12 @@ class UnifiedAIClient:
         # Ollama
         self._strategies['ollama'] = OllamaStrategy(base_url=self.config.ollama_base_url)
 
+        # Google
+        if self.config.google_api_key:
+            self._strategies['google'] = GoogleStrategy(api_key=self.config.google_api_key)
+
         # Add other strategies here as they are implemented
         self._strategies['openrouter'] = OpenRouterStrategy()
-        self._strategies['google'] = GoogleStrategy()
         self._strategies['anthropic'] = AnthropicStrategy()
         self._strategies['deepseek'] = DeepSeekStrategy()
         self._strategies['mistral'] = MistralStrategy()
@@ -311,6 +421,17 @@ class UnifiedAIClient:
 
         return await strategy.embed(text, model)
 
+    async def shutdown(self):
+        """Shuts down all provider strategies and closes their connections."""
+        logger.info("🔌 Shutting down UnifiedAIClient strategies...")
+        for name, strategy in self._strategies.items():
+            try:
+                await strategy.close()
+            except Exception as e:
+                logger.error(f"Error closing strategy {name}: {e}")
+        self._strategies.clear()
+        global _client_instance
+        _client_instance = None
 # --- Singleton Client Instance ---
 _client_instance = None
 
