@@ -974,10 +974,10 @@ class RAGSystem:
             if not query_embedding:
                 logger.error("❌ Could not create query embedding")
                 return []
-            
+
             # Search in vector database
             results = await self.vector_db.search(query_embedding, top_k)
-            
+
             # Cache results
             if use_cache and results:
                 cache_key = f"search:{hashlib.md5(query.encode()).hexdigest()}"
@@ -990,9 +990,9 @@ class RAGSystem:
 
                 cache_data = json.dumps([asdict(result) for result in results], default=datetime_serializer)
                 self.cache.setex(cache_key, 1800, cache_data)  # Cache for 30 minutes
-            
+
             return results
-            
+
         except Exception as e:
             logger.error(f"❌ Error during search: {e}")
             return []

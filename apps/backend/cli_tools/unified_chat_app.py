@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox
 import json
 import threading
+import asyncio
 import time
 import asyncio
 import subprocess
